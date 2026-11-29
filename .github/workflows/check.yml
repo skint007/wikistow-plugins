@@ -1,0 +1,139 @@
+# Check a pull request to the catalog, and merge it when it only adds
+# versions to listed plugins.
+#
+# This runs as pull_request_target, so from the main branch's own copy of
+# this file, with a token that can label and merge. The pull request is
+# only ever read as data: its files are checked out into change/, and
+# nothing in them is run. The CLI comes from WikiStow's main branch.
+name: Check
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.decide.outputs.verdict }}
+    steps:
+      # The catalog before the change: main as it is now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: base
+          persist-credentials: false
+      # The change, merged into main as GitHub would merge it: data only.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: change
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: skint007/wikistow
+          ref: main
+          path: wikistow
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: wikistow/.node-version
+      - name: Build the wikistow CLI
+        working-directory: wikistow
+        run: |
+          npm install -g "$(node -p "require('./package.json').packageManager")"
+          pnpm install --frozen-lockfile --filter '@wikistow/cli...' --filter wikistow
+          pnpm --filter @wikistow/cli build
+      - name: Check the catalog
+        run: |
+          set +e
+          node wikistow/apps/cli/dist/wikistow.mjs plugin catalog change \
+            --base base --download --json > result.json
+          echo "$?" > status
+          cat result.json
+      - name: Decide
+        id: decide
+        run: |
+          status=$(cat status)
+          # Every file the change touches, from main to the merge.
+          diff -rq --exclude=.git base change | sed -E 's#^Only in (base|change)/?([^:]*): (.*)$#\2/\3#; s#^Files base/(.*) and change/.* differ$#\1#; s#^/##' > changed
+          others=$(grep -cvE '^plugins/[a-z0-9][a-z0-9-]{0,63}\.json$' changed || true)
+          {
+            echo "## Catalog check"
+            echo
+            if [ "$status" != 0 ]; then
+              echo "The checks failed:"
+              echo
+              jq -r '.error.problems[]? // empty | "- \(.)"' result.json
+              jq -r '.error.failures[]? // empty | "- \(.id) \(.version): \(.problem)"' result.json
+              jq -r 'if (.error.problems // .error.failures) then empty else "- \(.error.message // "unknown")" end' result.json
+            else
+              echo "Every file and signature checks out, and each new version's files are what its author signed."
+              echo
+              jq -r '.check[] | "- checked \(.id) \(.version)"' result.json
+              reasons=$(jq -r '.review[]' result.json)
+              if [ -n "$reasons" ] || [ "$others" != 0 ]; then
+                echo
+                echo "A maintainer needs to review it:"
+                echo
+                jq -r '.review[] | "- \(.)"' result.json
+                grep -vE '^plugins/[a-z0-9][a-z0-9-]{0,63}\.json$' changed | sed 's#^#- it changes #'
+              fi
+            fi
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" != 0 ]; then verdict=failed
+          elif [ -n "$(jq -r '.review[]' result.json)" ] || [ "$others" != 0 ]; then verdict=review
+          else verdict=merge
+          fi
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: summary
+          path: summary.md
+      - if: steps.decide.outputs.verdict == 'failed'
+        run: exit 1
+
+  act:
+    needs: check
+    if: ${{ always() && needs.check.result != 'skipped' && needs.check.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      VERDICT: ${{ needs.check.outputs.verdict }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: summary
+      - name: Comment, label, or merge
+        run: |
+          gh pr comment "$PR" --edit-last --create-if-none --body-file summary.md
+          case "$VERDICT" in
+            merge)
+              gh pr edit "$PR" --remove-label "needs maintainer" || true
+              # Only the commit that was checked.
+              gh pr merge "$PR" --squash --match-head-commit "$HEAD"
+              # A merge by this token starts no workflow itself.
+              gh workflow run publish.yml --ref main
+              ;;
+            review)
+              gh label create "needs maintainer" --color d93f0b \
+                --description "Needs a maintainer's review" 2>/dev/null || true
+              gh pr edit "$PR" --add-label "needs maintainer"
+              ;;
+          esac
