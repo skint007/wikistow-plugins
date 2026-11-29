@@ -42,3 +42,4 @@ Move your old key file away, run `wikistow plugin key` again, and put the new pu
 Maintainers pull a plugin or a version that turns out to be harmful by adding it to `removed.json`, with the reason. Servers stop offering it, and say why.
 
 To report a plugin, open an issue here.
+
